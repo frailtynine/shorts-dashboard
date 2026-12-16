@@ -4,11 +4,13 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
+import httpx
 import pytest
 from sqlalchemy.orm import Session
 
 import app.api.routers.dashboard as dashboard_module
 import app.services.channel_overview as channel_overview_module
+import app.services.youtube_api_client as youtube_api_client_module
 import app.services.youtube_api_processing as youtube_api_processing_module
 from app.core.config import Settings
 from app.db.crud import ChannelOverviewCRUD, RetrievedShortCRUD
@@ -16,56 +18,91 @@ from app.schemas.models import ChannelOverviewCreate, RetrievedShortCreate
 from app.services.utils import parse_iso8601_duration
 
 
-class FakeYoutubeDL:
-    def __init__(self, opts: dict, info: dict | None, error: Exception | None):
-        self.opts = opts
-        self.info = info
-        self.error = error
-        self.calls: list[tuple[str, bool]] = []
+class FakeHTTPResponse:
+    def __init__(self, payload: dict, status_code: int = 200) -> None:
+        self.payload = payload
+        self.status_code = status_code
 
-    def __enter__(self):
-        return self
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            request = httpx.Request("GET", "https://test")
+            raise httpx.HTTPStatusError(
+                "error",
+                request=request,
+                response=httpx.Response(self.status_code, request=request),
+            )
 
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def extract_info(self, url: str, download: bool = False):
-        self.calls.append((url, download))
-        if self.error is not None:
-            raise self.error
-        return self.info
+    def json(self) -> dict:
+        return self.payload
 
 
-def install_fake_ytdlp(
+CHANNEL_ITEM = {
+    "id": "UCtestchannel00000000000",
+    "snippet": {
+        "title": "Test Channel",
+        "description": "Channel description",
+        "customUrl": "@testchannel",
+    },
+    "statistics": {
+        "viewCount": "44000",
+        "subscriberCount": "1200",
+        "hiddenSubscriberCount": False,
+        "videoCount": "5",
+    },
+}
+
+
+def install_fake_youtube_api(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    info: dict | None,
-    error: Exception | None = None,
-) -> FakeYoutubeDL:
-    state: dict[str, FakeYoutubeDL] = {}
+    channels: list[dict],
+    shorts: list[dict] | None = None,
+    ytdlp_error: Exception | None = None,
+    videos_status: int = 200,
+    videos: list[dict] | None = None,
+) -> list[tuple[str, dict]]:
+    calls: list[tuple[str, dict]] = []
 
-    def fake_youtube_dl(opts: dict) -> FakeYoutubeDL:
-        client = FakeYoutubeDL(opts=opts, info=info, error=error)
-        state["client"] = client
-        return client
+    def fake_get(url: str, params: dict, timeout: float) -> FakeHTTPResponse:
+        resource = url.rsplit("/", 1)[-1]
+        calls.append((resource, params))
+        if resource == "channels":
+            return FakeHTTPResponse({"items": channels})
+        if resource == "videos":
+            if videos_status != 200:
+                return FakeHTTPResponse({}, videos_status)
+            return FakeHTTPResponse({"items": videos or []})
+        raise AssertionError(f"unexpected resource {resource}")
+
+    monkeypatch.setattr(youtube_api_client_module.httpx, "get", fake_get)
+    monkeypatch.setattr(
+        channel_overview_module,
+        "get_settings",
+        lambda: Settings(youtube_api_key="test-key", sync_max_results=500),
+    )
+
+    class FakeYoutubeDL:
+        def __init__(self, opts: dict) -> None:
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, url: str, download: bool = False):
+            calls.append(("yt-dlp", {"url": url, **self.opts}))
+            if ytdlp_error is not None:
+                raise ytdlp_error
+            return {"entries": shorts or []}
 
     monkeypatch.setattr(
         channel_overview_module.yt_dlp,
         "YoutubeDL",
-        fake_youtube_dl,
+        FakeYoutubeDL,
     )
-    return state
-
-
-class FakeHTTPResponse:
-    def __init__(self, payload: dict) -> None:
-        self.payload = payload
-
-    def raise_for_status(self) -> None:
-        return None
-
-    def json(self) -> dict:
-        return self.payload
+    return calls
 
 
 def build_channel_overview(channel_id: str) -> ChannelOverviewCreate:
@@ -108,47 +145,80 @@ def install_test_session_scope(
 def test_get_channel_data_builds_expected_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    state = install_fake_ytdlp(
+    calls = install_fake_youtube_api(
         monkeypatch,
-        info={
-            "title": "Test Channel",
-            "subscriber_count": 1200,
-            "video_count": 5,
-            "view_count": 44000,
-            "description": "Channel description",
-            "thumbnail": "https://img.test/channel.jpg",
-            "entries": [
-                {"id": "short-1", "title": "First short"},
-                {"id": "short-2", "title": "Second short"},
-            ],
-        },
+        channels=[CHANNEL_ITEM],
+        shorts=[
+            {"id": "short-1", "title": "First short"},
+            {"id": "short-2", "title": "Second short"},
+        ],
+        videos=[
+            {
+                "id": "short-1",
+                "statistics": {
+                    "viewCount": "100",
+                    "likeCount": "10",
+                    "commentCount": "1",
+                },
+            },
+            {"id": "short-2", "statistics": {"viewCount": "250"}},
+        ],
     )
 
     payload = channel_overview_module.ChannelOverviewService().get_channel_data(
-        "channel-123"
+        "@testchannel"
     )
     assert set(payload) == {"channel_overview", "entries", "view_count"}
-    assert payload["channel_overview"].channel_id == "channel-123"
-    assert payload["channel_overview"].channel_title == "Test Channel"
+    overview = payload["channel_overview"]
+    assert overview.channel_id == "@testchannel"
+    assert overview.channel_title == "Test Channel"
+    assert overview.channel_follower_count == 1200
+    assert overview.playlist_count == 5
+    assert overview.uploader_url == "https://www.youtube.com/@testchannel"
     assert payload["view_count"] == 44000
-    assert payload["entries"][0].video_id == "short-1"
+    assert [e.video_id for e in payload["entries"]] == ["short-1", "short-2"]
     assert payload["entries"][0].title == "First short"
-    assert payload["entries"][1].video_id == "short-2"
-    assert state["client"].calls == [
-        ("https://www.youtube.com/channel-123/shorts", False)
-    ]
+    assert payload["entries"][0].view_count == 100
+    assert payload["entries"][0].like_count == 10
+    assert payload["entries"][1].view_count == 250
+    assert payload["entries"][1].comment_count == 0
+
+    assert calls[0] == (
+        "channels",
+        {
+            "part": "snippet,statistics,contentDetails",
+            "forHandle": "@testchannel",
+            "key": "test-key",
+        },
+    )
+    assert calls[1][0] == "yt-dlp"
+    assert calls[1][1]["url"] == (
+        "https://www.youtube.com/channel/UCtestchannel00000000000/shorts"
+    )
+    assert calls[1][1]["playlistend"] == 500
+    assert calls[2] == (
+        "videos",
+        {"part": "statistics", "id": "short-1,short-2", "key": "test-key"},
+    )
+
+
+def test_get_channel_data_accepts_channel_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = install_fake_youtube_api(monkeypatch, channels=[CHANNEL_ITEM])
+
+    channel_overview_module.ChannelOverviewService().get_channel_data(
+        "UCtestchannel00000000000"
+    )
+
+    assert calls[0][1]["id"] == "UCtestchannel00000000000"
+    assert "forHandle" not in calls[0][1]
 
 
 def test_get_channel_data_returns_empty_entries_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    install_fake_ytdlp(
-        monkeypatch,
-        info={
-            "title": "Empty Channel",
-            "entries": [],
-        },
-    )
+    install_fake_youtube_api(monkeypatch, channels=[CHANNEL_ITEM], shorts=[])
 
     payload = channel_overview_module.ChannelOverviewService().get_channel_data(
         "empty-channel"
@@ -161,7 +231,7 @@ def test_get_channel_data_returns_empty_entries_list(
 def test_get_channel_data_raises_for_missing_channel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    install_fake_ytdlp(monkeypatch, info=None)
+    install_fake_youtube_api(monkeypatch, channels=[])
 
     with pytest.raises(ValueError, match="missing-channel"):
         channel_overview_module.ChannelOverviewService().get_channel_data(
@@ -169,13 +239,29 @@ def test_get_channel_data_raises_for_missing_channel(
         )
 
 
-def test_get_channel_data_propagates_inaccessible_channel_error(
+def test_get_channel_data_propagates_api_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    install_fake_ytdlp(
+    install_fake_youtube_api(
         monkeypatch,
-        info=None,
-        error=RuntimeError("Channel is inaccessible"),
+        channels=[CHANNEL_ITEM],
+        shorts=[{"id": "short-1", "title": "First short"}],
+        videos_status=403,
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        channel_overview_module.ChannelOverviewService().get_channel_data(
+            "blocked-channel"
+        )
+
+
+def test_get_channel_data_propagates_ytdlp_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_fake_youtube_api(
+        monkeypatch,
+        channels=[CHANNEL_ITEM],
+        ytdlp_error=RuntimeError("Channel is inaccessible"),
     )
 
     with pytest.raises(RuntimeError, match="inaccessible"):
@@ -316,7 +402,7 @@ def test_retrieve_full_short_data_uses_youtube_data_api(
         calls.append({"url": url, "params": params, "timeout": timeout})
         return FakeHTTPResponse(fixture_payload)
 
-    monkeypatch.setattr(youtube_api_processing_module.httpx, "get", fake_get)
+    monkeypatch.setattr(youtube_api_client_module.httpx, "get", fake_get)
     monkeypatch.setattr(
         youtube_api_processing_module,
         "get_settings",
@@ -350,7 +436,7 @@ def test_retrieve_full_short_data_marks_missing_items_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        youtube_api_processing_module.httpx,
+        youtube_api_client_module.httpx,
         "get",
         lambda url, params, timeout: FakeHTTPResponse({"items": []}),
     )

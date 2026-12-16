@@ -31,7 +31,8 @@ Default local database URL:
 ## Sync Workers
 
 - YouTube retrieval job:
-  - iterates channel Shorts tabs with `yt-dlp`
+  - lists channel Shorts IDs with `yt-dlp`
+  - fetches channel stats and per-Short views/likes/comments via YouTube Data API
   - updates channel-level data and discovered Shorts
   - uses `YOUTUBE_RETRIEVAL_INTERVAL_SECONDS`
   - sleeps `YOUTUBE_RETRIEVAL_CHANNEL_PAUSE_SECONDS` between channels
