@@ -1,7 +1,5 @@
 from datetime import UTC, datetime
 
-import httpx
-
 from app.core.config import get_settings
 from app.schemas.models import RetrievedShortSchema, RetrievedShortUpdate
 from app.services.channel_overview import ChannelOverviewService
@@ -10,6 +8,7 @@ from app.services.utils import (
     parse_iso8601_duration,
     pick_thumbnail_url,
 )
+from app.services.youtube_api_client import YoutubeAPIClient
 
 
 class YoutubeAPIProcessingService:
@@ -112,27 +111,8 @@ class YoutubeAPIProcessingService:
         self,
         video_ids: list[str],
     ) -> list[dict]:
-        api_key = get_settings().youtube_api_key
-        if not api_key:
-            raise ValueError("YOUTUBE_API_KEY is not configured.")
-
-        items: list[dict] = []
-        for batch in chunked(video_ids, 50):
-            response = httpx.get(
-                "https://www.googleapis.com/youtube/v3/videos",
-                params={
-                    "part": "snippet,contentDetails,statistics",
-                    "id": ",".join(batch),
-                    "key": api_key,
-                },
-                timeout=3.0,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            if payload.get("error"):
-                raise ValueError(str(payload["error"]))
-            items.extend(payload.get("items") or [])
-        return items
+        client = YoutubeAPIClient(get_settings().youtube_api_key)
+        return client.get_videos(video_ids)
 
     def _parse_published_at(self, value: object) -> datetime | None:
         if not isinstance(value, str) or not value:

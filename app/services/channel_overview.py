@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import yt_dlp
 
 from app.ai.client import AIProcessor
+from app.core.config import get_settings
 from app.db.crud import ChannelOverviewCRUD, RetrievedShortCRUD, ThemeCRUD
 from app.db.session import session_scope
 from app.schemas.models import (
@@ -12,53 +13,107 @@ from app.schemas.models import (
     RetrievedShortSchema,
     RetrievedShortUpdate,
 )
+from app.services.youtube_api_client import YoutubeAPIClient
+
+
+def _to_int(value: object) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)
 
 
 class ChannelOverviewService:
 
     def get_channel_data(self, channel_id: str) -> dict:
+        client = YoutubeAPIClient(get_settings().youtube_api_key)
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            raise ValueError(f"Channel with ID {channel_id} not found.")
 
+        youtube_channel_id = channel["id"]
+        snippet = channel.get("snippet") or {}
+        statistics = channel.get("statistics") or {}
+        custom_url = str(snippet.get("customUrl") or "")
+        channel_overview = ChannelOverviewCreate(
+            channel_id=channel_id,
+            channel_title=str(snippet.get("title") or ""),
+            channel_url=(
+                f"https://www.youtube.com/channel/{youtube_channel_id}"
+            ),
+            uploader_id=custom_url,
+            uploader_url=(
+                f"https://www.youtube.com/{custom_url}" if custom_url else ""
+            ),
+            description=str(snippet.get("description") or ""),
+            channel_follower_count=(
+                None
+                if statistics.get("hiddenSubscriberCount")
+                else _to_int(statistics.get("subscriberCount"))
+            ),
+            playlist_count=_to_int(statistics.get("videoCount")),
+            last_synced_at=datetime.now(timezone.utc),
+        )
+
+        playlist_items = self._list_channel_shorts(
+            youtube_channel_id,
+            get_settings().sync_max_results,
+        )
+        video_ids = [item["id"] for item in playlist_items]
+        stats_by_id = {
+            video["id"]: video.get("statistics") or {}
+            for video in client.get_videos(video_ids, part="statistics")
+        }
+
+        fetched_at = datetime.now(timezone.utc)
+        entries = []
+        for item in playlist_items:
+            video_id = item["id"]
+            video_stats = stats_by_id.get(video_id, {})
+            entries.append(
+                RetrievedShortCreate(
+                    video_id=video_id,
+                    channel_id=channel_id,
+                    channel_title=channel_overview.channel_title,
+                    title=str(item.get("title") or ""),
+                    view_count=_to_int(video_stats.get("viewCount")) or 0,
+                    like_count=_to_int(video_stats.get("likeCount")) or 0,
+                    comment_count=(
+                        _to_int(video_stats.get("commentCount")) or 0
+                    ),
+                    fetched_at=fetched_at,
+                )
+            )
+
+        return {
+            "channel_overview": channel_overview,
+            "entries": entries,
+            "view_count": _to_int(statistics.get("viewCount")) or 0,
+        }
+
+    def _list_channel_shorts(
+        self,
+        youtube_channel_id: str,
+        max_results: int,
+    ) -> list[dict]:
+        """List Shorts via yt-dlp; only IDs and titles are used from it."""
         ydl_opts = {
             "quiet": True,
             "skip_download": True,
             "extract_flat": True,
-            "force_generic_extractor": True,
-            "js_runtimes": {
-                "node": {}
-            }
+            "playlistend": max_results,
+            "js_runtimes": {"node": {}},
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(
-                f'https://www.youtube.com/{channel_id}/shorts', download=False
+                f"https://www.youtube.com/channel/{youtube_channel_id}/shorts",
+                download=False,
             )
-            if info is None:
-                raise ValueError(f"Channel with ID {channel_id} not found.")
-            channel_overview = ChannelOverviewCreate(
-                channel_id=channel_id,
-                channel_title=info.get("title", ""),
-                subscriber_count=info.get("subscriber_count", 0),
-                video_count=info.get("video_count", 0),
-                view_count=info.get("view_count", 0),
-                description=info.get("description", ""),
-                profile_image_url=info.get("thumbnail", ""),
-                last_synced_at=datetime.now(timezone.utc)
-            )
-            entries = [
-                RetrievedShortCreate(
-                    video_id=entry.get("id"),
-                    channel_id=channel_id,
-                    title=entry.get("title"),
-                    view_count=entry.get("view_count", 0),
-                    fetched_at=datetime.now(timezone.utc),
-                    channel_title=channel_overview.channel_title
-
-                ) for entry in info.get("entries")
-            ]
-        return {
-            "channel_overview": channel_overview,
-            "entries": entries,
-            "view_count": int(info.get("view_count") or 0),
-        }
+        if info is None:
+            raise ValueError(f"Channel {youtube_channel_id} not found.")
+        return [
+            entry for entry in info.get("entries") or []
+            if entry and entry.get("id")
+        ]
 
     def save_channel_data(
         self,
